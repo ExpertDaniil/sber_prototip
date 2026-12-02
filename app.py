@@ -72,7 +72,21 @@ def read_run(rid):
     return json.loads(row[0])
 
 
+from procurement import endpoints as exercise_endpoints
+app.include_router(exercise_endpoints(DB))
+
+
 @app.get("/")
+def workbench():
+    return FileResponse(ROOT / "workbench.html")
+
+
+@app.get("/workbench.js")
+def workbench_script():
+    return FileResponse(ROOT / "workbench.js", media_type="application/javascript")
+
+
+@app.get("/checks")
 def index():
     return FileResponse(ROOT / "index.html")
 

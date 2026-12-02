@@ -99,22 +99,30 @@ def generate(facts, model, base, access):
               'и возможен один пересмотр доставки; refresh, если КП просрочено и возможно обновление; '
               'review, если запаса недостаточно, условия не подходят или нужен человек. '
               'Сначала проверь наличие, затем актуальность, затем полную стоимость.')
+    value = json_completion(facts, system, model, base, access, 64)
     try:
-        body = {"model": model, "messages": [{"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(facts, ensure_ascii=False)}],
-                "temperature": 0.1, "max_tokens": 64}
-        result = request_json(base + "/chat/completions",
-                      json.dumps(body, ensure_ascii=False).encode(),
-                      {"Authorization": "Bearer " + access, "Content-Type": "application/json"})
-        content = result["choices"][0]["message"]["content"].strip()
-        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.I)
-        value = json.loads(fence.group(1) if fence else content)
         if not isinstance(value, dict) or set(value) != {"action"} or value["action"] not in (
                 "cheaper", "refresh", "recommend", "review"):
             raise ValueError("schema")
         return value["action"]
     except (KeyError, IndexError, AttributeError, ValueError, TypeError) as exc:
         raise ModelFailure("Ответ не прошёл проверку формата. Требуется ручное решение.") from exc
+
+def json_completion(facts, system, model, base, access, max_tokens):
+    try:
+        body = {"model": model, "messages": [{"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(facts, ensure_ascii=False)}],
+                "temperature": 0.1, "max_tokens": max_tokens}
+        result = request_json(base + "/chat/completions",
+                      json.dumps(body, ensure_ascii=False).encode(),
+                      {"Authorization": "Bearer " + access, "Content-Type": "application/json"})
+        content = result["choices"][0]["message"]["content"].strip()
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.I)
+        value = json.loads(fence.group(1) if fence else content)
+        return value
+    except (KeyError, IndexError, AttributeError, ValueError, TypeError) as exc:
+        raise ModelFailure("Ответ модели не прошёл проверку формата JSON.") from exc
+
 
 # Only official GigaChat hosts receive the bearer token. Older projects can use the legacy host.
 API_BASES = ("https://api.giga.chat/v1", "https://gigachat.devices.sberbank.ru/api/v1")
@@ -136,7 +144,7 @@ def chat_models(catalog):
     return names
 
 
-def propose(facts):
+def with_available_model(invoke):
     """Return a validated action and the exact model ID used for this generation."""
     access = token()
     override = os.getenv("GIGACHAT_MODEL", "").strip()
@@ -157,7 +165,11 @@ def propose(facts):
         candidates = [override] if override else sorted(names, key=lambda n: {"GigaChat-2":0, "GigaChat":1}.get(n,2))
         for name in candidates:
             try:
-                return generate(facts, name, base, access), name
+                return invoke(name, base, access), name
             except NotFound as exc:
                 failures.append(f"{exc} · модель {name}")
     raise ModelFailure("API вернул HTTP 404. " + " | ".join(failures))
+
+
+def propose(facts):
+    return with_available_model(lambda name, base, access: generate(facts, name, base, access))
