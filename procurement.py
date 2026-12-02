@@ -69,11 +69,13 @@ def best(rows):
 
 
 FIELDS = ("price","packs_per_unit","freight","days","stock","postpay")
+LABELS = dict(price="цена единицы", packs_per_unit="пачек в упаковке", freight="доплата за доставку",
+              days="срок доставки", stock="остаток", postpay="постоплата")
 PROMPT = ("Ты помощник закупщика. Извлеки данные из писем. Верни JSON-объект с ключами N,O,T. "
           "Значение каждого ключа — объект с полями price (цена за единицу продажи в рублях), "
           "packs_per_unit (пачек в единице), freight (рублей за весь заказ), days (срок первой поставки в днях), "
           "stock (доступно пачек сейчас), postpay (постоплата, boolean). Первые пять полей — целые числа. "
-          "Используй null при отсутствии данных. Опирайся только на текст писем.")
+          "Фраза «доставка включена» явно означает freight=0. Если цена указана за пачку, packs_per_unit=1. Используй null при отсутствии данных. Опирайся только на текст писем.")
 
 
 def extract(variant,revised):
@@ -87,7 +89,8 @@ def extract(variant,revised):
         for field, expected in zip(FIELDS,records(variant,revised)[d["code"]]):
             got=row.get(field) if isinstance(row,dict) else None
             if type(got) is not type(expected) or got!=expected:
-                raise model.ModelFailure(f"Сверка с учётной записью поставщика: {d['doc']}, поле {field}. Расхождение требует проверки.")
+                hint = " В письме доставка включена: доплата 0 ₽." if field=="freight" and expected==0 else ""
+                raise model.ModelFailure(f"КП {d['doc']} («{d['supplier']}»): модель не подтвердила поле «{LABELS[field]}».{hint} Сравнение остановлено.")
     return name
 
 
@@ -199,14 +202,22 @@ def endpoints(db_path):
             ref=best(compare(t["variant"],True))
             chosen=next((r for r in rows if r["code"]==cmd.supplier),None)
             ok=bool(chosen and not chosen["issues"] and cmd.total==chosen["total"])
-            event(t,"Закупщик","Зафиксировал решение по заявке")
-            end=time.time()
-            t.update(status="done",ended=end,result=dict(supplier=cmd.supplier,entered=cmd.total,
-                actual=chosen["total"] if chosen else None, note=cmd.note, verified=ok, comparison=rows,
-                benchmark=ref["total"], best_supplier=ref["supplier"],
-                premium=chosen["total"]-ref["total"] if ok else None, wall=end-t["started"],
-                work=max(0,end-t["started"]-t["paused"]-t["wait"])))
-            pair["current"]=1
+            if chosen and not ok:
+                reasons = list(chosen["issues"])
+                if cmd.total != chosen["total"]:
+                    reasons.append(f"вы ввели {cmd.total} ₽, по КП {chosen['formula']} = {chosen['total']} ₽")
+                explanation = f"«{chosen['supplier']}»: " + ". ".join(reasons) + ". Исправьте решение или передайте на уточнение."
+                t.setdefault("attempts",[]).append(dict(supplier=cmd.supplier,entered=cmd.total,reason=explanation))
+                event(t,"Проверка решения",explanation)
+            else:
+                event(t,"Закупщик","Зафиксировал решение по заявке")
+                end=time.time()
+                t.update(status="done",ended=end,result=dict(supplier=cmd.supplier,entered=cmd.total,
+                    actual=chosen["total"] if chosen else None, note=cmd.note, verified=ok, comparison=rows,
+                    benchmark=ref["total"], best_supplier=ref["supplier"],
+                    premium=chosen["total"]-ref["total"] if ok else None, wall=end-t["started"],
+                    work=max(0,end-t["started"]-t["paused"]-t["wait"])))
+                pair["current"]=1
         else: raise HTTPException(409,"Эта операция сейчас недоступна")
         pair["rev"]+=1
         with closing(sqlite3.connect(db_path)) as db:

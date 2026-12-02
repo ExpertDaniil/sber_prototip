@@ -40,20 +40,23 @@ class ExerciseTests(unittest.TestCase):
         self.assertEqual(self.r["trials"][0]["result"]["premium"],1200)
         self.step("begin")
         self.step("finish",supplier="O",total=380)
-        self.assertFalse(self.r["trials"][1]["result"]["verified"])
-        self.assertIsNone(self.r["trials"][1]["result"]["premium"])
+        self.assertEqual(self.r["trials"][1]["status"],"open")
+        self.assertIn("78200",self.r["trials"][1]["attempts"][0]["reason"])
+        self.step("finish",supplier="O",total=78200)
+        self.assertTrue(self.r["trials"][1]["result"]["verified"])
 
     def test_extraction_rejects_unconfirmed_fact(self):
         values={k:dict(zip(p.FIELDS,v)) for k,v in p.records("B",False).items()}
         values["T"]["stock"]=200
         with patch.object(p.model,"with_available_model",return_value=(values,"demo")):
-            with self.assertRaisesRegex(p.model.ModelFailure,"B-T-v1, поле stock"):
+            with self.assertRaisesRegex(p.model.ModelFailure,"B-T-v1.*остаток"):
                 p.extract("B",False)
 
     def test_wrong_terms_and_reference(self):
         self.step("begin")
         self.step("finish",supplier="T",total=74000)
-        self.assertFalse(self.r["trials"][0]["result"]["verified"])
+        self.assertEqual(self.r["trials"][0]["status"],"open")
+        self.assertIn("предоплата",self.r["trials"][0]["attempts"][0]["reason"])
         example=self.c.get("/worked-example").json()
         self.assertEqual(p.best(example["before"])["total"],79200)
         self.assertEqual(p.best(example["after"])["total"],78000)
