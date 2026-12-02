@@ -1,7 +1,10 @@
 """Server-side adapter. The model may suggest only an action."""
 import json
 import os
+import socket
+import re
 import ssl
+from pathlib import Path
 import time
 import uuid
 from urllib import error, parse, request
@@ -22,23 +25,46 @@ class NoRedirect(request.HTTPRedirectHandler):
 
 
 def post(url, payload, headers):
+    stage = "OAuth" if "/oauth" in url else "Генерация"
+    host = parse.urlsplit(url).netloc
+    context = ssl.create_default_context()
     try:
-        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=str(Path(__file__).with_name("gigachat-root.pem")))
         if path := os.getenv("GIGACHAT_CA_FILE"):
             context.load_verify_locations(cafile=path)
-        opener = request.build_opener(NoRedirect(), request.HTTPSHandler(context=context))
-        req = request.Request(url, data=payload, headers={"Accept": "application/json", **headers})
+    except (OSError, ValueError) as exc:
+        raise ModelFailure(f"{stage} · CA_FILE. Проверьте путь и PEM-формат файла сертификатов.") from exc
+    opener = request.build_opener(NoRedirect(), request.HTTPSHandler(context=context))
+    req = request.Request(url, data=payload, headers={"Accept": "application/json", **headers})
+    try:
         with opener.open(req, timeout=30) as reply:
             return json.load(reply)
     except error.HTTPError as exc:
-        raise ModelFailure(f"GigaChat HTTP {exc.code}. Проверьте доступ, модель и scope.") from exc
-    except (OSError, ValueError) as exc:
-        raise ModelFailure("Нет корректного ответа GigaChat. Проверьте сеть и доверенные сертификаты.") from exc
+        hints = {400:"Проверьте scope проекта и параметры запроса.",
+                 401:"Проверьте ключ авторизации и scope проекта.",
+                 402:"Проверьте баланс проекта.", 403:"У проекта нет доступа к операции.",
+                 404:"Проверьте имя доступной модели в GIGACHAT_MODEL.",
+                 422:"Проверьте модель и формат запроса.", 429:"Достигнут лимит. Повторите позже."}
+        raise ModelFailure(f"{stage} · HTTP {exc.code} · {host}. {hints.get(exc.code,'Проверьте доступность сервиса.')}") from exc
+    except (OSError, error.URLError) as exc:
+        cause = getattr(exc, "reason", exc)
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            hint = f"TLS · {cause.verify_message}. Проверьте дату компьютера. Для корпоративного прокси укажите его CA в GIGACHAT_CA_FILE."
+        elif isinstance(cause, socket.gaierror):
+            hint = "DNS. Проверьте разрешение имени сервера и настройки сети."
+        elif isinstance(cause, TimeoutError):
+            hint = "TIMEOUT. Проверьте доступ к этому хосту и порту."
+        else:
+            hint = f"NETWORK ({type(cause).__name__}). Проверьте прокси и разрешение исходящего соединения."
+        raise ModelFailure(f"{stage} · {host} · {hint}") from exc
+    except ValueError as exc:
+        raise ModelFailure(f"{stage} · {host} · Ответ сервера не в формате JSON. Проверьте прокси.") from exc
 
 
 def token():
     global _cached
     key = os.getenv("GIGACHAT_CREDENTIALS", "").strip()
+    key = re.sub(r"^Basic\s+", "", key, flags=re.I).strip()
     if not key:
         raise ModelFailure("Для GigaChat задайте GIGACHAT_CREDENTIALS перед запуском.")
     with _lock:
@@ -49,10 +75,16 @@ def token():
                       parse.urlencode({"scope": scope}).encode(),
                       {"Authorization": "Basic " + key, "RqUID": str(uuid.uuid4()),
                        "Content-Type": "application/x-www-form-urlencoded"})
-        expiry = float(result["expires_at"])
+        try:
+            access = result["access_token"]
+            expiry = float(result["expires_at"])
+            if not isinstance(access, str) or not access:
+                raise ValueError("token")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ModelFailure("OAuth · Некорректный формат ответа с токеном.") from exc
         if expiry > 10**11:
             expiry /= 1000
-        _cached = result["access_token"], expiry
+        _cached = access, expiry
         return _cached[0]
 
 
@@ -69,7 +101,9 @@ def propose(facts, model):
         result = post("https://api.giga.chat/v1/chat/completions",
                       json.dumps(body, ensure_ascii=False).encode(),
                       {"Authorization": "Bearer " + token(), "Content-Type": "application/json"})
-        value = json.loads(result["choices"][0]["message"]["content"])
+        content = result["choices"][0]["message"]["content"].strip()
+        fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.I)
+        value = json.loads(fence.group(1) if fence else content)
         if not isinstance(value, dict) or set(value) != {"action"} or value["action"] not in (
                 "cheaper", "refresh", "recommend", "review"):
             raise ValueError("schema")

@@ -1,0 +1,36 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Закупка А4 · Пилот</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5ef;color:#1b332f;font:16px/1.5 Inter,system-ui,sans-serif}main{max-width:1020px;margin:auto;padding:30px 20px}header,.row,.actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #becac3;padding-bottom:18px}h1{font-size:clamp(28px,5vw,46px);margin:0;letter-spacing:-.05em}h2{font-size:19px;margin:0 0 16px}article{background:white;border:1px solid #d5ded5;border-radius:12px;padding:24px;margin-top:18px}label{display:grid;gap:5px;font-size:14px}input,select,button{font:inherit;border:1px solid #adc1b4;border-radius:6px;padding:9px 12px;color:inherit;background:white}button{cursor:pointer}button:disabled{opacity:.5;cursor:wait}.primary{background:#15523f;color:white;border-color:#15523f}a{color:#15523f}.row{align-items:flex-end}.actions{margin-top:16px}table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:9px 6px;border-bottom:1px solid #e1e8e1}th{color:#50685d}p{margin:8px 0}.muted{color:#52685d}.wrap{overflow-x:auto}#err{color:#8f321d}li{margin:5px 0}#state{font-weight:650}button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #ebac43}[hidden]{display:none!important}
+</style><main><header><h1>Замер с закупщиком</h1><a href="/">К автопрогону</a><a href="/results.csv">Скачать журнал CSV ↓</a></header>
+<article id="setup"><h2>Провести закупку</h2><p>Вы — закупщик. Получите предложение, проверьте наличие, цену и срок, затем одобрите закупку или передайте её на разбор. Для оценки активных секунд наблюдатель ведёт отдельный замер.</p><form id="new" class="row"><label>Код участника<input name="participant" required maxlength="24" pattern="[A-Za-zА-Яа-яЁё0-9_\-]+" value="P01"></label><label>Заявка<select name="case" id="cases"></select></label><label>Режим<select name="mode"><option value="manual">Ручной</option><option value="gigachat">Агент с GigaChat</option><option value="replay">Репетиция по правилам</option></select></label><button class="primary">Открыть заявку</button></form></article>
+<p id="err" role="alert"></p><p id="pending" role="status"></p>
+<section hidden id="work"><article><h2 id="heading"></h2><p id="spec"></p><p id="state"></p><div class="actions" id="actions"></div></article>
+<article id="offers" hidden><h2>Предложения поставщика</h2><div class="wrap"><table><thead><tr><th>Источник</th><th>₽/пачка</th><th>Доставка</th><th>Всего</th><th>В наличии</th><th>Условия</th></tr></thead><tbody id="rows"></tbody></table></div></article>
+<article><h2>Журнал решений</h2><ol id="events"></ol></article>
+<article hidden id="measure"><h2>Завершение замера</h2><p id="elapsed"></p><form id="save" class="row"><label>Активное время по секундомеру, с<input type="number" step="0.1" min="0" name="active" required></label><label>Что пришлось исправить<input name="note" maxlength="400"></label><button>Сохранить</button></form><button style="margin-top:14px" id="reset">К следующему прогону</button></article></section></main>
+<script>
+const el=id=>document.getElementById(id);
+let run=null,busy=false;
+for(const n of [1,2,3,4]) for(const v of ['A','B']) el('cases').add(new Option('Заявка '+n+v+' · '+(v==='A'?'200':'180')+' пачек',n+v));
+async function api(url,body){const res=await fetch(url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});const data=await res.json();if(!res.ok)throw Error(typeof data.detail==='string'?data.detail:'Проверьте поля формы.');return data}
+async function task(fn){if(busy)return;busy=true;el('pending').textContent='Обрабатываем запрос…';el('err').textContent='';document.querySelectorAll('button').forEach(b=>b.disabled=true);
+try{await fn()}catch(e){el('err').textContent=e.message}finally{el('pending').textContent='';busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
+function apply(r){if(r.events.at(-1)?.who==='GigaChat')el('err').textContent=r.events.at(-1).text;run=r;localStorage.setItem('pilot-current',r.id);render()}
+function cmd(action,fields={}){return task(async()=>apply(await api('/runs/'+run.id,{rev:run.rev,action,...fields})))}
+const labels={manual:'Ручной режим',gigachat:'GigaChat',replay:'Репетиция по правилам'};
+function render(){const r=run,open=r.status==='open';el('work').hidden=false;el('setup').hidden=true;
+el('heading').textContent='Заявка '+r.case+' · '+labels[r.mode];el('spec').textContent=r.qty+' пачек белой А4, 80 г/м², по 500 листов. Москва, до 3 дней, постоплата. Бюджет с доставкой и налогами 80 000 ₽.';
+el('state').textContent=({open:(!r.quotes.length ? 'Сначала запросите предложение у поставщика.' : 'Сверьте последнее КП с заявкой и выберите действие.'),approved:'КП одобрено',escalated:'Передано на разбор'})[r.status];
+el('actions').replaceChildren();function button(title,action,primary){const b=document.createElement('button');b.textContent=title;if(primary)b.className='primary';b.onclick=()=>cmd(action);el('actions').append(b)}
+if(open){if(r.mode!=='manual')button('Провести переговоры','agent',true);
+if(!r.quotes.length)button('Запросить КП','quote',r.mode==='manual');
+if(r.quotes.length===1){button('Пересмотреть доставку','cheaper');button('Обновить срок КП','refresh')}
+if(r.quotes.length)button('Одобрить КП v'+r.quotes.at(-1).version,'approve',true);button('Передать на разбор','review')}
+el('offers').hidden=!r.quotes.length;el('rows').replaceChildren();for(const q of r.quotes){const tr=document.createElement('tr');for(const v of [q.source,q.unit,q.shipping,q.total,q.stock,q.days+' дня · постоплата · '+(q.valid?'действует':'просрочено')]){const td=document.createElement('td');td.textContent=v;tr.append(td)}el('rows').append(tr)}
+el('events').replaceChildren();for(const ev of r.events){const li=document.createElement('li');li.textContent=ev.at+' с · '+ev.who+' · '+ev.text;el('events').append(li)}
+el('measure').hidden=open;if(!open){el('elapsed').textContent='Длительность до решения '+r.elapsed+' с. '+(r.active_seconds===null?'Введите замер наблюдателя.':'Сохранено активное время '+r.active_seconds+' с.');el('save').elements.active.value=r.active_seconds??'';el('save').elements.note.value=r.note}}
+el('new').onsubmit=e=>{e.preventDefault();task(async()=>{apply(await api('/runs',Object.fromEntries(new FormData(e.target))));if(run.mode!=='manual'){el('pending').textContent='Агент проверяет предложение и согласует условия…';apply(await api('/runs/'+run.id,{rev:run.rev,action:'agent'}))}})};
+el('save').onsubmit=e=>{e.preventDefault();cmd('metrics',{active_seconds:Number(e.target.elements.active.value),note:e.target.elements.note.value})};
+el('reset').onclick=()=>{localStorage.removeItem('pilot-current');location.reload()};
+const current=localStorage.getItem('pilot-current');if(current)task(async()=>{try{apply(await api('/runs/'+current))}catch(e){localStorage.removeItem('pilot-current');throw e}});
+</script></html>

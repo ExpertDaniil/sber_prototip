@@ -121,19 +121,26 @@ def run_agent(r):
             except model.ModelFailure as exc:
                 r["model_errors"] += 1
                 log(r, "GigaChat", str(exc))
-                return
+                return "error"
             finally:
                 r["model_seconds"] += time.monotonic()-before
         if chosen != allowed:
             r["blocks"] += 1
             log(r, "Контроль", f"Предложение {chosen} остановлено правилами. Проверьте КП вручную.")
-            return
+            return "blocked"
+        reasons = {
+            "cheaper": f'Сумма {q["total"]} ₽ выше лимита {r["budget"]} ₽. Запрашивает пересмотр доставки.',
+            "refresh": "Срок КП истёк. Запрашивает актуальную версию.",
+            "review": f'Проверяет доступность: {q["stock"]} пачек на заказ {q["qty"]}. Требуется решение закупщика.',
+            "recommend": f'В наличии {q["stock"]} пачек. Полная цена {q["total"]} ₽ в бюджете, КП действует.'
+        }
+        log(r, "Проверка условий", reasons[chosen])
         if chosen in ("cheaper", "refresh"):
             supplier(r, chosen)
         else:
             log(r, "Агент заказчика", "Рекомендует одобрить текущее КП" if chosen=="recommend"
                 else "Передаёт на проверку из-за несоответствия условий")
-            return
+            return chosen
 
 
 @app.post("/runs/{rid}")
@@ -195,3 +202,82 @@ def results():
                              len(r["quotes"]), json.dumps(r["events"], ensure_ascii=False)])
     return Response("\ufeff"+f.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition":"attachment; filename=pilot.csv"})
+
+
+@app.post("/connection")
+def connection():
+    """Probe the same chat path, including schema validation, as a real negotiation."""
+    q = offer("1A", 1)
+    name = os.getenv("GIGACHAT_MODEL", "GigaChat")
+    try:
+        result = model.propose({"лимит":80000, "заявка":{"пачек":200, "дней":3,
+                               "постоплата":True, "sku":"A4-80-500"}, "КП":q}, name)
+    except model.ModelFailure as exc:
+        return {"ok":False, "message":str(exc)}
+    return {"ok":True, "message":f"{name} ответила. Авторизация и генерация работают.",
+            "action":result}
+
+
+class Scenario(BaseModel):
+    case: str = Field(pattern=r"^[1-4][AB]$")
+    mode: Literal["gigachat", "replay"]
+
+
+@app.post("/simulate")
+def simulate(s: Scenario):
+    # A technical trial ends at the agent's recommendation. No human approval is recorded.
+    r = dict(case=s.case, mode=s.mode, quotes=[], events=[], start=time.time(), budget=80000,
+             qty=200 if s.case.endswith("A") else 180, blocks=0, model_errors=0, model_seconds=0.0,
+             model_id=os.getenv("GIGACHAT_MODEL", "GigaChat") if s.mode=="gigachat" else None)
+    conclusion = run_agent(r)
+    q = r["quotes"][-1]
+    expected = "review" if s.case.startswith("3") else "recommend"
+    return {**r, "conclusion":conclusion, "expected":expected,
+            "passed":conclusion==expected, "cost":q["total"] if conclusion=="recommend" else None,
+            "seconds":round(time.time()-r["start"],3)}
+
+
+@app.get("/pilot")
+def pilot():
+    return FileResponse(ROOT / "pilot.html")
+
+
+@app.get("/dashboard.js")
+def dashboard_js():
+    return FileResponse(ROOT / "dashboard.js", media_type="application/javascript")
+
+
+@app.get("/comparison")
+def comparison():
+    from collections import defaultdict
+    from statistics import median
+    pairs = defaultdict(lambda: {"manual":[], "gigachat":[]})
+    with closing(sqlite3.connect(DB)) as db:
+        for (raw,) in db.execute("SELECT data FROM runs"):
+            r = json.loads(raw)
+            if r["mode"] in ("manual","gigachat") and r["elapsed"] is not None:
+                pairs[r["participant"], r["case"][0]][r["mode"]].append(r)
+    gaps, active, prices = [], [], []
+    for group in pairs.values():
+        if len(group["manual"])!=1 or len(group["gigachat"])!=1:
+            continue
+        a, b = group["manual"][0], group["gigachat"][0]
+        if a["case"] == b["case"]:
+            continue
+        expected = "escalated" if a["case"][0]=="3" else "approved"
+        if any(r["status"]!=expected for r in (a,b)):
+            continue
+        gaps.append(a["elapsed"]-b["elapsed"])
+        if a["active_seconds"] is not None and b["active_seconds"] is not None:
+            active.append(a["active_seconds"]-b["active_seconds"])
+        if expected=="approved":
+            deviation = [r["quotes"][-1]["total"] - offer(r["case"],2,"cheaper")["total"] for r in (a,b)]
+            prices.append(deviation[1]<=deviation[0])
+    if not gaps:
+        return {"message":"Парных результатов пока нет. Для одной пары используйте один код участника и разные варианты одного сценария, например 2A вручную и 2B с GigaChat."}
+    message = (f"Корректных уникальных пар: {len(gaps)}. Медианная разница «вручную минус GigaChat» по полному времени: {median(gaps):+.1f} с. "
+               f"По активному времени: {median(active):+.1f} с ({len(active)} пар)." if active else
+               f"Корректных уникальных пар: {len(gaps)}. Разница по полному времени (медиана): {median(gaps):+.1f} с. Активные секунды для пары ещё не записаны.")
+    if prices:
+        message += f" Отклонение от достижимой цены не хуже ручного результата в {sum(prices)} из {len(prices)} одобренных пар."
+    return {"message":message+" Повторные и некорректные пары доступны в CSV и исключены из этой сводки."}
