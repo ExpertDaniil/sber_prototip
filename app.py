@@ -84,7 +84,7 @@ def start(s: Start):
     run = dict(**s.model_dump(), id=uuid.uuid4().hex, rev=0, start=time.time(), events=[], quotes=[],
                budget=80000, qty=200 if s.case.endswith("A") else 180, status="open",
                elapsed=None, active_seconds=None, note="", blocks=0, model_errors=0, model_seconds=0.0,
-               model_id=os.getenv("GIGACHAT_MODEL", "GigaChat") if s.mode=="gigachat" else None)
+               model_id=None)
     log(run, "Закупщик", "Открыта заявка")
     with closing(sqlite3.connect(DB)) as db:
         db.execute("INSERT INTO runs VALUES (?,0,?)", (run["id"], json.dumps(run)))
@@ -116,8 +116,8 @@ def run_agent(r):
         if r["mode"] == "gigachat":
             before = time.monotonic()
             try:
-                chosen = model.propose({"лимит":r["budget"], "заявка":{"пачек":r["qty"],"дней":3,
-                    "постоплата":True,"sku":"A4-80-500"}, "КП":q}, r["model_id"])
+                chosen, r["model_id"] = model.propose({"лимит":r["budget"], "заявка":{"пачек":r["qty"],"дней":3,
+                    "постоплата":True,"sku":"A4-80-500"}, "КП":q})
             except model.ModelFailure as exc:
                 r["model_errors"] += 1
                 log(r, "GigaChat", str(exc))
@@ -208,10 +208,9 @@ def results():
 def connection():
     """Probe the same chat path, including schema validation, as a real negotiation."""
     q = offer("1A", 1)
-    name = os.getenv("GIGACHAT_MODEL", "GigaChat")
     try:
-        result = model.propose({"лимит":80000, "заявка":{"пачек":200, "дней":3,
-                               "постоплата":True, "sku":"A4-80-500"}, "КП":q}, name)
+        result, name = model.propose({"лимит":80000, "заявка":{"пачек":200, "дней":3,
+                               "постоплата":True, "sku":"A4-80-500"}, "КП":q})
     except model.ModelFailure as exc:
         return {"ok":False, "message":str(exc)}
     return {"ok":True, "message":f"{name} ответила. Авторизация и генерация работают.",
@@ -228,7 +227,7 @@ def simulate(s: Scenario):
     # A technical trial ends at the agent's recommendation. No human approval is recorded.
     r = dict(case=s.case, mode=s.mode, quotes=[], events=[], start=time.time(), budget=80000,
              qty=200 if s.case.endswith("A") else 180, blocks=0, model_errors=0, model_seconds=0.0,
-             model_id=os.getenv("GIGACHAT_MODEL", "GigaChat") if s.mode=="gigachat" else None)
+             model_id=None)
     conclusion = run_agent(r)
     q = r["quotes"][-1]
     expected = "review" if s.case.startswith("3") else "recommend"

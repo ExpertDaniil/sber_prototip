@@ -29,13 +29,12 @@ if __name__ == "__main__":
     if args.doctor:
         import model
         try:
-            choice = model.propose({"лимит":80000, "заявка":{"пачек":200, "дней":3, "постоплата":True,
+            choice, name = model.propose({"лимит":80000, "заявка":{"пачек":200, "дней":3, "постоплата":True,
                                     "sku":"A4-80-500"}, "КП":{"stock":200, "qty":200, "valid":True,
-                                    "days":3, "postpay":True, "sku":"A4-80-500","total":78000,"version":1}},
-                                   os.getenv("GIGACHAT_MODEL", "GigaChat"))
+                                    "days":3, "postpay":True, "sku":"A4-80-500","total":78000,"version":1}})
         except model.ModelFailure as exc:
             print(exc)
             raise SystemExit(1)
-        print(f"OAuth и генерация работают. Ответ модели: {choice}")
+        print(f"OAuth и генерация работают. Ответ модели {name}: {choice}")
         raise SystemExit(0)
     uvicorn.run("app:app", host="127.0.0.1", port=8000, access_log=False)

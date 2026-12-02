@@ -24,8 +24,12 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def post(url, payload, headers):
-    stage = "OAuth" if "/oauth" in url else "Генерация"
+class NotFound(ModelFailure):
+    pass
+
+
+def request_json(url, payload, headers):
+    stage = "OAuth" if "/oauth" in url else ("Список моделей" if payload is None else "Генерация")
     host = parse.urlsplit(url).netloc
     context = ssl.create_default_context()
     try:
@@ -40,10 +44,11 @@ def post(url, payload, headers):
         with opener.open(req, timeout=30) as reply:
             return json.load(reply)
     except error.HTTPError as exc:
+        if exc.code == 404:
+            raise NotFound(f"{stage} · HTTP 404 · {url}") from exc
         hints = {400:"Проверьте scope проекта и параметры запроса.",
                  401:"Проверьте ключ авторизации и scope проекта.",
                  402:"Проверьте баланс проекта.", 403:"У проекта нет доступа к операции.",
-                 404:"Проверьте имя доступной модели в GIGACHAT_MODEL.",
                  422:"Проверьте модель и формат запроса.", 429:"Достигнут лимит. Повторите позже."}
         raise ModelFailure(f"{stage} · HTTP {exc.code} · {host}. {hints.get(exc.code,'Проверьте доступность сервиса.')}") from exc
     except (OSError, error.URLError) as exc:
@@ -71,7 +76,7 @@ def token():
         if _cached[1] > time.time() + 60:
             return _cached[0]
         scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
-        result = post("https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+        result = request_json("https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
                       parse.urlencode({"scope": scope}).encode(),
                       {"Authorization": "Basic " + key, "RqUID": str(uuid.uuid4()),
                        "Content-Type": "application/x-www-form-urlencoded"})
@@ -88,7 +93,7 @@ def token():
         return _cached[0]
 
 
-def propose(facts, model):
+def generate(facts, model, base, access):
     system = ('Ты агент покупателя. Верни только JSON с единственным полем action. '
               'Значения: recommend, если КП соответствует заявке; cheaper, если превышен бюджет '
               'и возможен один пересмотр доставки; refresh, если КП просрочено и возможно обновление; '
@@ -98,9 +103,9 @@ def propose(facts, model):
         body = {"model": model, "messages": [{"role": "system", "content": system},
                 {"role": "user", "content": json.dumps(facts, ensure_ascii=False)}],
                 "temperature": 0.1, "max_tokens": 64}
-        result = post("https://api.giga.chat/v1/chat/completions",
+        result = request_json(base + "/chat/completions",
                       json.dumps(body, ensure_ascii=False).encode(),
-                      {"Authorization": "Bearer " + token(), "Content-Type": "application/json"})
+                      {"Authorization": "Bearer " + access, "Content-Type": "application/json"})
         content = result["choices"][0]["message"]["content"].strip()
         fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.I)
         value = json.loads(fence.group(1) if fence else content)
@@ -110,3 +115,49 @@ def propose(facts, model):
         return value["action"]
     except (KeyError, IndexError, AttributeError, ValueError, TypeError) as exc:
         raise ModelFailure("Ответ не прошёл проверку формата. Требуется ручное решение.") from exc
+
+# Only official GigaChat hosts receive the bearer token. Older projects can use the legacy host.
+API_BASES = ("https://api.giga.chat/v1", "https://gigachat.devices.sberbank.ru/api/v1")
+
+
+def chat_models(catalog):
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("data"), list):
+        raise ModelFailure("Список моделей · Сервер вернул неизвестный формат каталога.")
+    names = []
+    for item in catalog["data"]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("id")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if item.get("type") == "chat" or (not item.get("type") and name.lower().startswith("gigachat")):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def propose(facts):
+    """Return a validated action and the exact model ID used for this generation."""
+    access = token()
+    override = os.getenv("GIGACHAT_MODEL", "").strip()
+    failures = []
+    for base in API_BASES:
+        try:
+            catalog = request_json(base + "/models", None, {"Authorization": "Bearer " + access})
+        except NotFound as exc:
+            failures.append(str(exc))
+            continue
+        names = chat_models(catalog)
+        if not names:
+            raise ModelFailure("В каталоге этого проекта нет чат-моделей. Проверьте доступ к генерации в кабинете GigaChat.")
+        if override and override not in names:
+            raise ModelFailure(f"Заданная вручную модель {override} отсутствует в каталоге. "
+                               f"Уберите GIGACHAT_MODEL для автовыбора. Доступны: {', '.join(names)}.")
+        # Prefer the base tier when available. Preserve provider order for other IDs.
+        candidates = [override] if override else sorted(names, key=lambda n: {"GigaChat-2":0, "GigaChat":1}.get(n,2))
+        for name in candidates:
+            try:
+                return generate(facts, name, base, access), name
+            except NotFound as exc:
+                failures.append(f"{exc} · модель {name}")
+    raise ModelFailure("API вернул HTTP 404. " + " | ".join(failures))

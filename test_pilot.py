@@ -28,13 +28,13 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(final["status"], "open" if case[0]=="3" else "approved")
 
     def test_model_cannot_approve_bad_price(self):
-        with patch.dict(os.environ,GIGACHAT_CREDENTIALS="test"), patch.object(app.model,"propose",return_value="recommend"):
+        with patch.dict(os.environ,GIGACHAT_CREDENTIALS="test"), patch.object(app.model,"propose",return_value=("recommend","demo")):
             r = self.step(self.begin(mode="gigachat"),"agent")
         self.assertEqual((r["blocks"], r["status"], len(r["quotes"])), (1,"open",1))
         self.assertEqual(self.step(r,"approve")["blocks"],2)
 
     def test_model_workflow(self):
-        with patch.dict(os.environ,GIGACHAT_CREDENTIALS="test"), patch.object(app.model,"propose",side_effect=["cheaper","recommend"]):
+        with patch.dict(os.environ,GIGACHAT_CREDENTIALS="test"), patch.object(app.model,"propose",side_effect=[("cheaper","demo"),("recommend","demo")]):
             r=self.step(self.begin(mode="gigachat"),"agent")
         self.assertEqual([q["total"] for q in r["quotes"]],[82000,78000])
         self.assertEqual(self.step(r,"approve")["status"],"approved")
